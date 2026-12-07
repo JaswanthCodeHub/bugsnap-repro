@@ -1,0 +1,32 @@
+name: Backend quality
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:environment
+      - name: Start isolated PostgreSQL
+        shell: bash
+        run: |
+          export BUGSNAP_TEST_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$BUGSNAP_TEST_PASSWORD"
+          docker compose -p bugsnap-day4 -f infra/compose.test.yml up -d --wait
+          echo "TEST_DATABASE_URL=postgresql://bugsnap_test:$BUGSNAP_TEST_PASSWORD@127.0.0.1:55432/bugsnap_test" >> "$GITHUB_ENV"
+      - run: pnpm exec prisma generate --config prisma.test.config.ts
+      - run: pnpm exec prisma migrate deploy --config prisma.test.config.ts
+      - run: pnpm exec prisma migrate status --config prisma.test.config.ts
+      - run: pnpm test:coverage
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: pnpm --filter @bugsnap/dashboard test
+      - run: pnpm --filter @bugsnap/dashboard test:ui

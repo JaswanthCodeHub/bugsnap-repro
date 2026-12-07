@@ -1,0 +1,269 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../apps/api/src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum WorkspaceRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum BugReportStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum BugReportSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String?
+  name         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships       Membership[]
+  createdWorkspaces Workspace[]  @relation("WorkspaceCreator")
+}
+
+model Workspace {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  createdBy   User         @relation("WorkspaceCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  memberships Membership[]
+  projects    Project[]
+
+  @@index([createdById])
+}
+
+model Membership {
+  id          String        @id @default(cuid())
+  userId      String
+  workspaceId String
+  role        WorkspaceRole @default(MEMBER)
+  createdAt   DateTime      @default(now())
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+}
+
+model Project {
+  id          String   @id @default(cuid())
+  workspaceId String
+  name        String
+  slug        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  reports   BugReport[]
+  repositories Repository[]
+
+  @@unique([workspaceId, slug])
+  @@index([workspaceId, createdAt])
+}
+
+model BugReport {
+  id              String            @id @default(cuid())
+  projectId       String
+  title           String            @db.VarChar(200)
+  description     String            @db.Text
+  pageUrl         String            @db.Text
+  status          BugReportStatus   @default(OPEN)
+  severity        BugReportSeverity @default(MEDIUM)
+  browserName     String?
+  browserVersion  String?
+  operatingSystem String?
+  viewportWidth   Int?
+  viewportHeight  Int?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  finding ScanFinding?
+  issue FindingIssue?
+  assigneeId String?
+  resolutionNotes String? @db.Text
+
+  @@index([projectId, status, createdAt])
+  @@index([createdAt])
+}
+
+enum RepositoryScanStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum FindingStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+  REPORTED
+}
+
+enum FindingConfidence {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+model Repository {
+  id String @id @default(cuid())
+  projectId String
+  owner String
+  name String
+  url String
+  branch String
+  defaultBranch String
+  description String?
+  language String?
+  visibility String @default("public")
+  commitSha String
+  status String @default("CONNECTED")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  scans RepositoryScan[]
+  issues FindingIssue[]
+  audits RepositoryAudit[]
+  ruleOverrides Json?
+  @@unique([projectId, owner, name, branch])
+  @@index([projectId, createdAt])
+}
+
+model RepositoryScan {
+  id String @id @default(cuid())
+  repositoryId String
+  status RepositoryScanStatus @default(QUEUED)
+  commitSha String?
+  scannerVersion String @default("1.0.0")
+  createdAt DateTime @default(now())
+  startedAt DateTime?
+  completedAt DateTime?
+  filesInspected Int @default(0)
+  filesEligible Int @default(0)
+  totalBytes Int @default(0)
+  totalFindings Int @default(0)
+  warnings String[] @default([])
+  error String?
+  inspectedPaths String[] @default([])
+  enabledRules String[] @default([])
+  coverageComplete Boolean @default(false)
+  placeholderCount Int @default(0)
+  githubStatus Json?
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  findings ScanFinding[]
+  @@index([repositoryId, createdAt])
+  @@index([status, createdAt])
+}
+
+model ScanFinding {
+  id String @id @default(cuid())
+  scanId String
+  ruleId String
+  title String @db.VarChar(200)
+  description String @db.Text
+  severity BugReportSeverity
+  confidence FindingConfidence
+  filePath String
+  startLine Int
+  endLine Int
+  evidence String @db.Text
+  suggestedFix String @db.Text
+  references String[] @default([])
+  status FindingStatus @default(OPEN)
+  reportId String? @unique
+  issueId String?
+  fingerprint String?
+  category String @default("SECURITY")
+  classification FindingClassification @default(NEEDS_REVIEW)
+  classificationReason String @default("Legacy pattern finding; contextual review required.")
+  evidenceQuality String @default("PATTERN")
+  occurrences Int @default(1)
+  changeType String @default("NEW")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  scan RepositoryScan @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  report BugReport? @relation(fields: [reportId], references: [id], onDelete: SetNull)
+  issue FindingIssue? @relation(fields: [issueId], references: [id], onDelete: SetNull)
+  @@index([scanId, severity, createdAt])
+  @@unique([scanId, fingerprint])
+  @@index([issueId, createdAt])
+}
+
+enum FindingClassification {
+  CONFIRMED
+  FALSE_POSITIVE
+  NEEDS_REVIEW
+  ACCEPTED_RISK
+  FIXED
+}
+
+model FindingIssue {
+  id String @id @default(cuid())
+  repositoryId String
+  fingerprint String
+  ruleId String
+  filePath String
+  classification FindingClassification @default(NEEDS_REVIEW)
+  classificationReason String @default("Contextual review required.")
+  firstScanId String
+  lastScanId String
+  firstCommit String
+  lastCommit String
+  firstSeenAt DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  absentSinceScanId String?
+  suppressed Boolean @default(false)
+  suppressionReason String?
+  suppressedBy String?
+  suppressedAt DateTime?
+  suppressionExpiresAt DateTime?
+  reportId String? @unique
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  findings ScanFinding[]
+  audits RepositoryAudit[]
+  report BugReport? @relation(fields: [reportId], references: [id], onDelete: SetNull)
+  @@unique([repositoryId, fingerprint])
+  @@index([repositoryId, lastSeenAt])
+}
+
+model RepositoryAudit {
+  id String @id @default(cuid())
+  repositoryId String
+  issueId String?
+  actorId String?
+  action String
+  reason String @db.Text
+  details Json?
+  createdAt DateTime @default(now())
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  issue FindingIssue? @relation(fields: [issueId], references: [id], onDelete: SetNull)
+  @@index([repositoryId, createdAt])
+  @@index([issueId, createdAt])
+}

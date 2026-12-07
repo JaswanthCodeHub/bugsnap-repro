@@ -6,10 +6,18 @@
   "scripts": {
     "dev": "turbo dev",
     "build": "turbo build",
-    "typecheck": "turbo typecheck"
+    "typecheck": "turbo typecheck",
+    "test": "pnpm --filter @bugsnap/api test",
+    "test:prepare": "node scripts/prepare-test-db.mjs",
+    "test:environment": "node --test scripts/test/test-environment.test.mjs scripts/test/docker-readiness.test.mjs",
+    "test:watch": "pnpm --filter @bugsnap/api test:watch",
+    "test:coverage": "pnpm --filter @bugsnap/api test:coverage"
   },
   "devDependencies": {
+    "dotenv": "^18.0.10",
+    "prisma": "7.10.0",
     "turbo": "^2.5.0",
     "typescript": "^5.8.0"
-  }
+  },
+  "packageManager": "pnpm@12.21.0"
 }

@@ -10,7 +10,11 @@ test-results/
 .env
 .env.*
 !.env.example
+!.env.test.example
+.env.test.local
 
 *.log
 .DS_Store
 Thumbs.db
+
+/apps/api/src/generated/prisma

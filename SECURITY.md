@@ -1,5 +1,31 @@
 # Security Policy
 
+## Local test database credentials
+
+Test URL validation rejects recognized example passwords even when URL encoded, and rejects malformed password percent encoding. The Docker startup helper classifies access denial separately from an unavailable Engine, launches Desktop at most once without elevation, bounds readiness waits and never changes security settings or contexts. OSV advisory identifiers accept mixed-case letters, digits and hyphens, including real lowercase GHSA IDs; URL/path characters remain rejected.
+
+Only root `.env.test.local` is loaded by the test URL helper; development `.env` is never loaded into tests. Explicit CI TEST_DATABASE_URL takes precedence without fallback. The existing loopback-host, test database/role, nonempty-password, dedicated-port and no-query/hash restrictions remain enforced.
+
+`pnpm test:prepare` captures Docker inspection output privately, validates the PostgreSQL 17 test container identity and its exact loopback binding, and verifies matching TCP and container cluster identifiers before migrations. It recovers existing initialization credentials or a working saved test password without changing database roles. The generated local file is Git-ignored; examples contain placeholders only. Neither raw credentials nor Docker inspection data are printed. Linux file mode is 0600; on Windows files inherit directory ACLs. A Windows rename fallback copies validated temporary configuration bytes before removing the temporary file.
+
+## Repository analysis boundary
+
+Public repository content is untrusted input. Outbound GitHub requests use a fixed api.github.com origin, validated owner/repository paths, encoded branch names, rejected redirects, explicit timeouts and response/file/count limits. Blob retrieval pins a commit SHA; symlinks, submodules, binary files and unsafe paths are skipped. No repository code, installer, lifecycle script or workflow executes.
+
+New endpoints require the existing JWT and workspace permissions. PostgreSQL advisory locks and a partial unique index guard duplicate active scans; finding conversion is transactionally idempotent. Configure identical concurrency limits across instances. Scan starts are rate limited per authenticated user. Workspace quotas are configurable but are not a commercial billing ledger.
+
+Finding evidence contains a rule and location rather than source snippets, so unidentified secrets in nearby code are not retained. Server GitHub tokens are never returned to clients. OSV receives validated package/version metadata only. Upstream error bodies are discarded. Review findings before creating reports; deterministic rules can miss vulnerabilities or produce false positives. Dependency severity is explicitly unknown when OSV batch output has no severity, with a MEDIUM triage default.
+
+No runtime AI provider is configured. Any future provider must treat repository content as data, send only masked minimum context, validate structured results and never use application/assistant subscription credentials. See [scanner boundaries and known limitations](docs/repository-intelligence.md).
+
+## Phase 2 review boundary
+
+Scanner findings remain potential issues until contextual review. Placeholder recognition is value/context based, with no blanket exclusion for examples or tests. AST detection avoids treating RegExp.exec, comments and inert literal markup as dynamic execution. Original credential values and surrounding source are never persisted or sent for explanations. Fingerprints omit literal values. Oversized contextual lines restrict coverage, preventing an apparent absence from becoming a verified fix.
+
+Review/suppression/rule mutations require workspace management rights, reasons and audit records. Credential detection cannot be disabled. Canonical issue/report conversion and scan finalization use repository locks and unique constraints; historical observations remain. Failed, same-commit, uncovered, changed-version or changed-rule absence cannot establish FIXED. Scope and file renames can require manual correlation.
+
+AI is an optional, explicit, rate-limited explanation of allowlisted finding metadata through fixed provider origins. It receives no repository source or review notes, treats paths as untrusted data, validates bounded JSON and never changes classification. Timeouts/unavailable states retain deterministic guidance. Remediation examples are unverified and cannot be automatically applied. No connected repository writes, commits, pushes or PRs are performed. See [Phase 2 documentation](docs/phase2-finding-intelligence.md).
+
 ## Project status
 
 BugSnap Repro is in early development and is not yet recommended for production use.
