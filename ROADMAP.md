@@ -87,4 +87,13 @@ This roadmap describes intended work. It is not a promise that every item or dat
 
 Contextual credential handling, AST call checks, canonical finding identities, review classifications, audited suppression/rule settings, optional provider explanations, illustrative remediation, reviewed report conversion, assignment/notes, coverage-aware comparison and Overview analytics are implemented in the Phase 2 working copy. Verification and original-checkout application must be reported separately; live AI remains optional configuration.
 
-Next: native-browser end-to-end checks on the applied checkout, shared multi-instance quota coordination, broader language/data-flow analysis, richer lockfile support, and source-aware remediation only with explicit user review. No automatic repository modification is planned.
+Next: deploy the approved durable session revocation migration to development/production PostgreSQL (`prisma7.config.ts`), complete optional live AI / disposable GitHub PR write checks if credentials are provisioned, and run shared multi-instance rate-limit quota coordination for multi-replica deployments.
+
+## Phase 13 — Autonomous QA, Concurrency Hardening & Release Readiness
+
+- Fixed Phase 12 fix-verification `RepeatableRead` snapshot isolation and deterministic `orderBy` tie-breakers across workspaces, members, projects, bug reports, scans, findings, and audits.
+- Fixed dashboard JSDOM click-race timing and repository disconnect confirmation modal state cleanup (`Repositories.tsx`).
+- Added activity-gated sliding session renewal (`POST /auth/refresh`) with CSRF rotation, hard login lifetime ceiling (`SESSION_MAX_LIFETIME_SECONDS`), multi-tab sync (`BroadcastChannel`), and configurable API rate limiting (`API_RATE_LIMIT_MAX`, default `300/min`).
+- Implemented durable PostgreSQL-backed token revocation (`RevokedToken` additive migration `20261208191500_durable_session_revocation`, `apps/api/src/revocation.ts`) shared across API restarts and replicas, atomic concurrent refresh exclusion, fail-closed revocation checks, and bounded expired-record pruning; deployed and verified against `bugsnap_test` without modifying development `bugsnap`.
+- Executed real headless Chromium verification (`apps/dashboard/test/real-browser-qa.mjs`) against the single local API server (`bugsnap_test`) and Vite dashboard (`10/10` scenarios PASS, zero console/page/unexpected network errors, zero responsive horizontal overflow).
+- Documented production hardening, release commands, and development DB migration instructions in [docs/phase13-release-readiness.md](docs/phase13-release-readiness.md).

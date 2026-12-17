@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import Fastify, {
   type FastifyReply,
   type FastifyRequest
@@ -8,6 +9,7 @@ import rateLimit from "@fastify/rate-limit";
 import argon2 from "argon2";
 import { repositoryRoutes, type RepositoryOptions } from "./repositories/routes.js";
 import { RepositoryError } from "./repositories/github.js";
+import { createRevocationStore } from "./revocation.js";
 
 import { Prisma } from "./generated/prisma/client.js";
 import type { PrismaClient } from "./generated/prisma/client.js";
@@ -17,11 +19,135 @@ declare module "@fastify/jwt" {
   interface FastifyJWT {
     payload: {
       sub: string;
+      jti?: string;
+      exp?: number;
+      absExp?: number;
     };
     user: {
       sub: string;
+      jti?: string;
+      exp?: number;
+      absExp?: number;
     };
   }
+}
+
+const SESSION_COOKIE = "bugsnap_session";
+const CSRF_COOKIE = "bugsnap_csrf";
+const DEFAULT_SESSION_TTL_SECONDS = 900;
+const DEFAULT_SESSION_MAX_LIFETIME_SECONDS = 28_800;
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function resolveSessionPolicy(): { ttlSeconds: number; maxLifetimeSeconds: number } {
+  const parseBounded = (name: string, fallback: number, min: number, max: number) => {
+    const raw = process.env[name]?.trim();
+    if (!raw) return fallback;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max) {
+      throw new Error(`Invalid ${name}: expected integer between ${min} and ${max}`);
+    }
+    return n;
+  };
+  const ttlSeconds = parseBounded("SESSION_TTL_SECONDS", DEFAULT_SESSION_TTL_SECONDS, 300, 3600);
+  const maxLifetimeSeconds = parseBounded(
+    "SESSION_MAX_LIFETIME_SECONDS",
+    Math.max(DEFAULT_SESSION_MAX_LIFETIME_SECONDS, ttlSeconds),
+    ttlSeconds,
+    86_400,
+  );
+  return { ttlSeconds, maxLifetimeSeconds };
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!header) return result;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const rawVal = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+
+function isSecureRequest(request: FastifyRequest): boolean {
+  if (process.env.COOKIE_SECURE === "true") return true;
+  if (process.env.COOKIE_SECURE === "false") return false;
+  if (request.protocol === "https") return true;
+  const forwarded = String(request.headers["x-forwarded-proto"] ?? "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  if (forwarded === "https") return true;
+  if (process.env.NODE_ENV === "production") {
+    const host = String(request.hostname ?? "")
+      .replace(/^\[|\]$/g, "")
+      .split(":")[0]
+      .toLowerCase();
+    if (host && host !== "localhost" && host !== "127.0.0.1" && host !== "::1") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function setSessionCookies(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  accessToken: string,
+  csrfToken: string,
+  maxAgeSeconds = DEFAULT_SESSION_TTL_SECONDS,
+) {
+  const secure = isSecureRequest(request) ? "; Secure" : "";
+  reply.header("Set-Cookie", [
+    `${SESSION_COOKIE}=${encodeURIComponent(accessToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`,
+    `${CSRF_COOKIE}=${encodeURIComponent(csrfToken)}; Path=/; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`,
+  ]);
+}
+
+function setCsrfCookie(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  csrfToken: string,
+  maxAgeSeconds = DEFAULT_SESSION_TTL_SECONDS,
+) {
+  const secure = isSecureRequest(request) ? "; Secure" : "";
+  reply.header(
+    "Set-Cookie",
+    `${CSRF_COOKIE}=${encodeURIComponent(csrfToken)}; Path=/; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`,
+  );
+}
+
+function clearSessionCookies(request: FastifyRequest, reply: FastifyReply) {
+  const secure = isSecureRequest(request) ? "; Secure" : "";
+  reply.header("Set-Cookie", [
+    `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${secure}`,
+    `${CSRF_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${secure}`,
+  ]);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function hasValidCsrf(cookies: Record<string, string>, request: FastifyRequest): boolean {
+  const csrfCookie = cookies[CSRF_COOKIE];
+  const csrfHeader = request.headers["x-csrf-token"];
+  return (
+    typeof csrfCookie === "string" &&
+    csrfCookie.length > 0 &&
+    typeof csrfHeader === "string" &&
+    constantTimeEqual(csrfCookie, csrfHeader)
+  );
 }
 
 type WorkspaceRole = "OWNER" | "ADMIN" | "MEMBER";
@@ -84,6 +210,7 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
   if (!jwtSecret || Buffer.byteLength(jwtSecret) < 32) {
     throw new Error("JWT_SECRET is missing or too short");
   }
+  const sessionPolicy = resolveSessionPolicy();
 
   const app = Fastify({
     logger: logLevel ? { level: logLevel, redact: ["req.headers.authorization", "req.headers.cookie"] } : false
@@ -95,22 +222,44 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
   app.register(fastifyJwt, {
     secret: jwtSecret,
     sign: {
-      expiresIn: "15m"
+      expiresIn: sessionPolicy.ttlSeconds
     },
     verify: {
       algorithms: ["HS256"]
     }
   });
 
-  // Register rate limiter
+  const rawGlobalMax = process.env.API_RATE_LIMIT_MAX?.trim();
+  const globalRateMax = rawGlobalMax ? Number(rawGlobalMax) : 300;
+  if (!Number.isInteger(globalRateMax) || globalRateMax < 60 || globalRateMax > 2000) {
+    throw new Error("Invalid API_RATE_LIMIT_MAX: expected integer between 60 and 2000");
+  }
+
+  // Register rate limiter (strict auth/scan/mutation route limits still apply independently)
   app.register(rateLimit, {
-    max: 100,
+    max: globalRateMax,
     timeWindow: "1 minute"
   });
 
+  const revocation = createRevocationStore(prisma);
+
+  async function revokeCookieSessionIfValid(request: FastifyRequest): Promise<void> {
+    const cookieToken = parseCookies(request.headers.cookie)[SESSION_COOKIE];
+    if (typeof cookieToken !== "string" || !cookieToken.trim()) return;
+    let decoded: { sub?: string; jti?: string; exp?: number } | null = null;
+    try {
+      decoded = app.jwt.verify<{ sub?: string; jti?: string; exp?: number }>(cookieToken);
+    } catch {
+      return;
+    }
+    if (typeof decoded?.jti === "string" && decoded.jti && typeof decoded?.sub === "string" && decoded.sub) {
+      await revocation.revoke(decoded.jti, decoded.sub, decoded.exp, "replaced", sessionPolicy.ttlSeconds);
+    }
+  }
+
   app.register(async function routes(app) {
     app.addHook("onSend", async (request, reply) => {
-      if (request.headers.authorization || request.routeOptions.url?.startsWith("/auth/")) {
+      if (request.headers.authorization || request.headers.cookie || request.routeOptions.url?.startsWith("/auth/")) {
         reply.header("Cache-Control", "no-store");
       }
     });
@@ -186,13 +335,60 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
       request: FastifyRequest,
       reply: FastifyReply
     ): Promise<void> => {
+      const authHeader = request.headers.authorization;
+      let cookieAuth = false;
+      let cookies: Record<string, string> = {};
+
       try {
-        await request.jwtVerify();
-        if (!isValidString(request.user.sub)) throw new Error("Missing subject");
+        if (authHeader) {
+          await request.jwtVerify();
+        } else {
+          cookies = parseCookies(request.headers.cookie);
+          const cookieToken = cookies[SESSION_COOKIE];
+          if (!isValidString(cookieToken)) throw new Error("Missing session cookie");
+          const decoded = app.jwt.verify<{ sub: string; jti?: string; exp?: number }>(cookieToken);
+          request.user = decoded;
+          cookieAuth = true;
+        }
+        if (!isValidString(request.user?.sub) || !isValidString(request.user?.jti)) {
+          throw new Error("Invalid token claims");
+        }
       } catch {
-        reply.code(401).send({
+        if (!authHeader && isValidString(cookies[SESSION_COOKIE])) {
+          clearSessionCookies(request, reply);
+        }
+        return reply.code(401).send({
           error: "Missing or invalid access token"
         });
+      }
+
+      let revoked = false;
+      try {
+        revoked = await revocation.isRevoked(request.user.jti!);
+      } catch (error) {
+        app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Token revocation check failed");
+        return reply.code(503).send({
+          error: "Session verification unavailable"
+        });
+      }
+
+      if (revoked) {
+        if (!authHeader && isValidString(cookies[SESSION_COOKIE])) {
+          clearSessionCookies(request, reply);
+        }
+        return reply.code(401).send({
+          error: "Missing or invalid access token"
+        });
+      }
+
+      if (cookieAuth) {
+        (request as FastifyRequest & { cookieAuthenticated?: boolean; parsedCookies?: Record<string, string> }).cookieAuthenticated = true;
+        (request as FastifyRequest & { parsedCookies?: Record<string, string> }).parsedCookies = cookies;
+        if (UNSAFE_METHODS.has(request.method) && !hasValidCsrf(cookies, request)) {
+          return reply.code(403).send({
+            error: "Invalid or missing CSRF token"
+          });
+        }
       }
     };
 
@@ -288,15 +484,34 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
           }
         });
 
-        const accessToken = app.jwt.sign({
-          sub: user.id
-        });
+        try {
+          await revokeCookieSessionIfValid(request);
+        } catch (error) {
+          app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Failed to revoke prior session on register");
+          return reply.code(503).send({
+            error: "Session verification unavailable"
+          });
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const absExp = nowSec + sessionPolicy.maxLifetimeSeconds;
+        const accessToken = app.jwt.sign(
+          {
+            sub: user.id,
+            jti: randomUUID(),
+            absExp
+          },
+          { expiresIn: sessionPolicy.ttlSeconds }
+        );
+        const csrfToken = randomBytes(24).toString("base64url");
+        setSessionCookies(request, reply, accessToken, csrfToken, sessionPolicy.ttlSeconds);
 
         return reply.code(201).send({
           message: "Registration successful",
           accessToken,
           tokenType: "Bearer",
-          expiresIn: 900,
+          expiresIn: sessionPolicy.ttlSeconds,
+          maxExpiresIn: sessionPolicy.maxLifetimeSeconds,
+          csrfToken,
           user
         });
       }
@@ -353,15 +568,34 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
           });
         }
 
-        const accessToken = app.jwt.sign({
-          sub: user.id
-        });
+        try {
+          await revokeCookieSessionIfValid(request);
+        } catch (error) {
+          app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Failed to revoke prior session on login");
+          return reply.code(503).send({
+            error: "Session verification unavailable"
+          });
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const absExp = nowSec + sessionPolicy.maxLifetimeSeconds;
+        const accessToken = app.jwt.sign(
+          {
+            sub: user.id,
+            jti: randomUUID(),
+            absExp
+          },
+          { expiresIn: sessionPolicy.ttlSeconds }
+        );
+        const csrfToken = randomBytes(24).toString("base64url");
+        setSessionCookies(request, reply, accessToken, csrfToken, sessionPolicy.ttlSeconds);
 
         return {
           message: "Login successful",
           accessToken,
           tokenType: "Bearer",
-          expiresIn: 900,
+          expiresIn: sessionPolicy.ttlSeconds,
+          maxExpiresIn: sessionPolicy.maxLifetimeSeconds,
+          csrfToken,
           user: {
             id: user.id,
             email: user.email,
@@ -394,12 +628,201 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
         });
 
         if (!user) {
+          clearSessionCookies(request, reply);
           return reply.code(401).send({
             error: "User account not found"
           });
         }
 
-        return { user };
+        const nowSec = Math.floor(Date.now() / 1000);
+        const exp = request.user.exp;
+        const expiresIn = typeof exp === "number"
+          ? Math.max(1, Math.floor(exp - nowSec))
+          : sessionPolicy.ttlSeconds;
+        const rawIat = (request.user as { iat?: unknown }).iat;
+        const absExp = typeof request.user.absExp === "number"
+          ? request.user.absExp
+          : (typeof rawIat === "number" ? rawIat : nowSec) + sessionPolicy.maxLifetimeSeconds;
+        const maxExpiresIn = Math.max(expiresIn, Math.floor(absExp - nowSec));
+        const reqExt = request as FastifyRequest & { cookieAuthenticated?: boolean; parsedCookies?: Record<string, string> };
+        if (reqExt.cookieAuthenticated) {
+          let csrfToken = reqExt.parsedCookies?.[CSRF_COOKIE];
+          if (!csrfToken) {
+            csrfToken = randomBytes(24).toString("base64url");
+            setCsrfCookie(request, reply, csrfToken, expiresIn);
+          }
+          return { user, expiresIn, maxExpiresIn, csrfToken };
+        }
+
+        return { user, expiresIn, maxExpiresIn };
+      }
+    );
+
+    // ==========================================
+    // SLIDING SESSION RENEWAL (BOUNDED BY HARD MAX LIFETIME)
+    // ==========================================
+
+    app.post(
+      "/auth/refresh",
+      {
+        onRequest: authenticate,
+        config: {
+          rateLimit: {
+            hook: "preHandler",
+            max: 30,
+            timeWindow: "15 minutes",
+            keyGenerator: (request) => request.user.sub
+          }
+        }
+      },
+      async (request, reply) => {
+        const user = await prisma.user.findUnique({
+          where: { id: request.user.sub },
+          select: { id: true, email: true, name: true, createdAt: true }
+        });
+
+        if (!user) {
+          clearSessionCookies(request, reply);
+          return reply.code(401).send({
+            error: "User account not found"
+          });
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const rawIat = (request.user as { iat?: unknown }).iat;
+        const absExp = typeof request.user.absExp === "number"
+          ? request.user.absExp
+          : (typeof rawIat === "number" ? rawIat : nowSec) + sessionPolicy.maxLifetimeSeconds;
+        const remainingMax = Math.floor(absExp - nowSec);
+        if (remainingMax <= 30) {
+          try {
+            await revocation.revoke(request.user.jti!, user.id, request.user.exp, "max_lifetime", sessionPolicy.ttlSeconds);
+          } catch (error) {
+            app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Session revocation failed at lifetime ceiling");
+            clearSessionCookies(request, reply);
+            return reply.code(503).send({
+              error: "Session verification unavailable"
+            });
+          }
+          clearSessionCookies(request, reply);
+          return reply.code(401).send({
+            error: "Session maximum lifetime reached. Sign in again."
+          });
+        }
+
+        const nextTtl = Math.min(sessionPolicy.ttlSeconds, remainingMax);
+        let claimed = false;
+        try {
+          claimed = await revocation.claimForRefresh(
+            request.user.jti!,
+            user.id,
+            request.user.exp,
+            sessionPolicy.ttlSeconds,
+          );
+        } catch (error) {
+          app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Atomic session refresh lock failed");
+          return reply.code(503).send({
+            error: "Session verification unavailable"
+          });
+        }
+        if (!claimed) {
+          clearSessionCookies(request, reply);
+          return reply.code(401).send({
+            error: "Session token already used or revoked"
+          });
+        }
+
+        const accessToken = app.jwt.sign(
+          {
+            sub: user.id,
+            jti: randomUUID(),
+            absExp
+          },
+          { expiresIn: nextTtl }
+        );
+        const csrfToken = randomBytes(24).toString("base64url");
+        setSessionCookies(request, reply, accessToken, csrfToken, nextTtl);
+
+        return {
+          message: "Session renewed",
+          accessToken,
+          tokenType: "Bearer",
+          expiresIn: nextTtl,
+          maxExpiresIn: remainingMax,
+          csrfToken,
+          user
+        };
+      }
+    );
+
+    // ==========================================
+    // USER LOGOUT
+    // ==========================================
+
+    app.post(
+      "/auth/logout",
+      async (request, reply) => {
+        const authHeader = request.headers.authorization;
+        let handledBearer = false;
+        let bearerToken: { sub: string; jti: string; exp?: number } | null = null;
+        if (authHeader) {
+          try {
+            await request.jwtVerify();
+            if (isValidString(request.user?.sub) && isValidString(request.user?.jti)) {
+              bearerToken = { sub: request.user.sub, jti: request.user.jti, exp: request.user.exp };
+            }
+            handledBearer = true;
+          } catch {
+            // Fall through to cookie check if bearer verification failed.
+          }
+        }
+        if (bearerToken) {
+          try {
+            await revocation.revoke(bearerToken.jti, bearerToken.sub, bearerToken.exp, "logout", sessionPolicy.ttlSeconds);
+          } catch (error) {
+            app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Session revocation failed during logout");
+            clearSessionCookies(request, reply);
+            return reply.code(503).send({ error: "Session revocation unavailable" });
+          }
+        }
+        if (!handledBearer) {
+          const cookies = parseCookies(request.headers.cookie);
+          const cookieToken = cookies[SESSION_COOKIE];
+          if (isValidString(cookieToken)) {
+            let decoded: { sub?: string; jti?: string; exp?: number } | null = null;
+            try {
+              decoded = app.jwt.verify<{ sub?: string; jti?: string; exp?: number }>(cookieToken);
+            } catch {
+              decoded = null;
+            }
+            if (decoded && isValidString(decoded.sub) && isValidString(decoded.jti)) {
+              let alreadyRevoked = false;
+              try {
+                alreadyRevoked = await revocation.isRevoked(decoded.jti);
+              } catch (error) {
+                app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Session revocation lookup failed during logout");
+                clearSessionCookies(request, reply);
+                return reply.code(503).send({ error: "Session revocation unavailable" });
+              }
+              if (!alreadyRevoked) {
+                if (!hasValidCsrf(cookies, request)) {
+                  return reply.code(403).send({
+                    error: "Invalid or missing CSRF token"
+                  });
+                }
+                try {
+                  await revocation.revoke(decoded.jti, decoded.sub, decoded.exp, "logout", sessionPolicy.ttlSeconds);
+                } catch (error) {
+                  app.log.error({ errorType: error instanceof Error ? error.name : "Unknown" }, "Session revocation write failed during logout");
+                  clearSessionCookies(request, reply);
+                  return reply.code(503).send({ error: "Session revocation unavailable" });
+                }
+              }
+            }
+          }
+        }
+        clearSessionCookies(request, reply);
+        return { message: "Signed out" };
       }
     );
 
@@ -479,9 +902,7 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
           include: {
             workspace: true
           },
-          orderBy: {
-            createdAt: "desc"
-          }
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }]
         });
 
         return {
@@ -532,9 +953,7 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
               }
             }
           },
-          orderBy: {
-            createdAt: "asc"
-          }
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }]
         });
 
         return {
@@ -809,9 +1228,7 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
           where: {
             workspaceId
           },
-          orderBy: {
-            createdAt: "desc"
-          }
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }]
         });
 
         return {
@@ -1027,9 +1444,7 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
           where: {
             projectId: request.params.projectId
           },
-          orderBy: {
-            createdAt: "desc"
-          }
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }]
         });
 
         return {
@@ -1250,7 +1665,10 @@ export function buildApp(prisma: PrismaClient, jwtSecret: string, logLevel?: str
       // These upstream messages are constants constructed by our repository service;
       // preserve their gateway status without exposing arbitrary internal errors.
       if (error instanceof RepositoryError) {
-        return reply.code(error.statusCode).send({ error: error.message });
+        return reply.code(error.statusCode).send({
+          error: error.message,
+          ...(error.code ? { code: error.code } : {}),
+        });
       }
       request.log.error({
         errorType: error instanceof Error ? error.name : "Unknown",
