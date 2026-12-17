@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { client, filterReports, validGithubUrl } from "../src/api.ts";
+import { ApiError, client, filterReports, validGithubUrl } from "../src/api.ts";
 
 test("repository URL validation rejects credentials, foreign hosts and ambiguous branch paths", () => {
   for(const url of ["https://github.com/org/repo", "https://github.com/org/repo/tree/main"]) assert.equal(validGithubUrl(url),true);
@@ -97,7 +97,39 @@ test("only an authenticated 401 expires the session", async (t) => {
     }),
   );
   await assert.rejects(client("token", callback).me());
-  assert.equal(expired, 1);
+  await assert.rejects(client("", callback, true, "csrf-1").me());
+  assert.equal(expired, 2);
+});
+test("cookie-authenticated client sends same-origin credentials, CSRF headers across unsafe methods, and ApiError status", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/api/workspaces") return Response.json({ csrfToken: "csrf-rotated", workspaces: [] });
+    return Response.json({ message: "ok" });
+  });
+  const api = client("", () => {}, true, "csrf-secret");
+  await api.workspaces();
+  await api.updateRules("repo", { "JS-DYNAMIC-EVAL": false }, "Reviewed override.");
+  await api.update("rep-1", { status: "RESOLVED" });
+  await api.remove("rep-1");
+  await api.logout();
+  assert.equal(calls[0].options.credentials, "same-origin");
+  assert.equal(calls[0].options.headers["X-CSRF-Token"], undefined);
+  assert.equal(calls[1].options.method, "PUT");
+  assert.equal(calls[1].options.headers["X-CSRF-Token"], "csrf-rotated");
+  assert.equal(calls[2].options.method, "PATCH");
+  assert.equal(calls[2].options.headers["X-CSRF-Token"], "csrf-rotated");
+  assert.equal(calls[3].options.method, "DELETE");
+  assert.equal(calls[3].options.headers["X-CSRF-Token"], "csrf-rotated");
+  assert.equal(calls[4].url, "/api/auth/logout");
+  assert.equal(calls[4].options.credentials, "same-origin");
+  assert.equal(calls[4].options.headers["X-CSRF-Token"], "csrf-rotated");
+  assert.equal(calls[4].options.headers.Authorization, undefined);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Denied" }, { status: 403 }));
+  await assert.rejects(
+    client().workspaces(),
+    (err) => err instanceof ApiError && err.status === 403 && err.message === "Denied",
+  );
 });
 test("invalid JSON and network failure produce readable errors", async (t) => {
   const fetch = t.mock.method(
@@ -110,4 +142,118 @@ test("invalid JSON and network failure produce readable errors", async (t) => {
     throw Error("socket closed");
   });
   await assert.rejects(client().workspaces(), /Cannot reach the API/);
+});
+test("Phase 11 GitHub access, lockfile regeneration, digest-bound approval, PR creation, and status refresh requests", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({ ok: true });
+  });
+  const api = client("", () => {}, true, "csrf-token-123");
+  await api.repositoryGithubAccess("r/one");
+  await api.githubFixStatus("f/one");
+  await api.submitRegeneratedLockfile("f/one", {
+    baseCommitSha: "a".repeat(40),
+    manifestContent: "{}",
+    lockfileContent: "{ \"lockfileVersion\": 3 }",
+    advisoryFixedVersion: "0.18.14",
+  });
+  await api.approvePatchProposal("f/one", "prop-1", "Verified diff", {
+    patchDigest: "b".repeat(64),
+    baseCommitSha: "a".repeat(40),
+  });
+  await api.createGitHubPullRequest("f/one", {
+    proposalId: "prop-1",
+    patchDigest: "b".repeat(64),
+    baseCommitSha: "a".repeat(40),
+    confirmed: true,
+    branchName: "bugsnap/fix-custom",
+  });
+  await api.refreshGitHubPullRequestStatus("f/one");
+
+  assert.equal(calls.length, 6);
+  assert.match(calls[0].url, /\/repositories\/r%2Fone\/github-access$/);
+  assert.equal(calls[0].options.method, "GET");
+  assert.equal(calls[0].options.headers["X-CSRF-Token"], undefined);
+  assert.match(calls[1].url, /\/findings\/f%2Fone\/github-fix$/);
+  assert.equal(calls[1].options.method, "GET");
+  assert.match(calls[2].url, /\/findings\/f%2Fone\/patch-proposal\/regenerated-lockfile$/);
+  assert.equal(calls[2].options.method, "POST");
+  assert.equal(calls[2].options.headers["X-CSRF-Token"], "csrf-token-123");
+  assert.match(calls[3].url, /\/findings\/f%2Fone\/patch-proposal\/approve$/);
+  assert.equal(calls[3].options.headers["X-CSRF-Token"], "csrf-token-123");
+  assert.deepEqual(JSON.parse(calls[3].options.body), {
+    proposalId: "prop-1",
+    reason: "Verified diff",
+    patchDigest: "b".repeat(64),
+    baseCommitSha: "a".repeat(40),
+  });
+  assert.match(calls[4].url, /\/findings\/f%2Fone\/github-fix$/);
+  assert.equal(calls[4].options.method, "POST");
+  assert.equal(calls[4].options.headers["X-CSRF-Token"], "csrf-token-123");
+  assert.equal(JSON.parse(calls[4].options.body).confirmed, true);
+  assert.match(calls[5].url, /\/findings\/f%2Fone\/github-fix\/refresh$/);
+  assert.equal(calls[5].options.method, "POST");
+  assert.equal(calls[5].options.headers["X-CSRF-Token"], "csrf-token-123");
+});
+
+test("Phase 10 analysis, patch proposal, approval, and developer report requests use encoded protected paths", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({ ok: true });
+  });
+  const api = client("session");
+  await api.explainFinding("f/one", true);
+  await api.generatePatchProposal("f/one", { baseCommitSha: "abc123" });
+  await api.approvePatchProposal("f/one", "prop-1", "Reviewed patch diff.");
+  await api.findingReportDocument("f/one");
+  assert.equal(calls[0].url, "/api/findings/f%2Fone/explanation");
+  assert.deepEqual(JSON.parse(calls[0].options.body), { force: true });
+  assert.equal(calls[1].url, "/api/findings/f%2Fone/patch-proposal");
+  assert.deepEqual(JSON.parse(calls[1].options.body), { baseCommitSha: "abc123" });
+  assert.equal(calls[2].url, "/api/findings/f%2Fone/patch-proposal/approve");
+  assert.deepEqual(JSON.parse(calls[2].options.body), { proposalId: "prop-1", reason: "Reviewed patch diff." });
+  assert.equal(calls[3].url, "/api/findings/f%2Fone/report");
+  assert.equal(calls[3].options.method, "GET");
+});
+
+test("Phase 12 fix verification, policy, summary, and verification report endpoints use CSRF and encoded paths", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({ ok: true });
+  });
+  const api = client("", () => {}, true, "csrf-p12");
+  await api.verificationPolicy("r/one");
+  await api.updateVerificationPolicy("r/one", { autoVerifyOnMerge: false, autoCloseLinkedReports: true, reason: "Policy update" });
+  await api.updateWorkspaceVerificationPolicy("w/one", { autoVerifyOnMerge: true, autoCloseLinkedReports: false });
+  await api.repositoryVerificationSummary("r/one");
+  await api.findingVerification("f/one");
+  await api.verifyFix("f/one", { forceRetry: true, closeLinkedReport: true });
+  await api.refreshFixVerification("f/one", { syncPullRequest: true });
+  await api.verificationReportDocument("f/one");
+  await api.refresh();
+
+  assert.equal(calls[0].url, "/api/repositories/r%2Fone/verification-policy");
+  assert.equal(calls[0].options.method, "GET");
+  assert.equal(calls[1].url, "/api/repositories/r%2Fone/verification-policy");
+  assert.equal(calls[1].options.method, "PUT");
+  assert.equal(calls[1].options.headers["X-CSRF-Token"], "csrf-p12");
+  assert.equal(calls[2].url, "/api/workspaces/w%2Fone/verification-policy");
+  assert.equal(calls[2].options.method, "PUT");
+  assert.equal(calls[2].options.headers["X-CSRF-Token"], "csrf-p12");
+  assert.equal(calls[3].url, "/api/repositories/r%2Fone/verification-summary");
+  assert.equal(calls[4].url, "/api/findings/f%2Fone/verification");
+  assert.equal(calls[5].url, "/api/findings/f%2Fone/verify-fix");
+  assert.equal(calls[5].options.method, "POST");
+  assert.deepEqual(JSON.parse(calls[5].options.body), { forceRetry: true, closeLinkedReport: true });
+  assert.equal(calls[5].options.headers["X-CSRF-Token"], "csrf-p12");
+  assert.equal(calls[6].url, "/api/findings/f%2Fone/verification/refresh");
+  assert.equal(calls[6].options.method, "POST");
+  assert.equal(calls[7].url, "/api/findings/f%2Fone/verification/report");
+  assert.equal(calls[7].options.method, "GET");
+  assert.equal(calls[8].url, "/api/auth/refresh");
+  assert.equal(calls[8].options.method, "POST");
+  assert.equal(calls[8].options.headers["X-CSRF-Token"], "csrf-p12");
 });

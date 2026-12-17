@@ -36,7 +36,8 @@ model User {
   updatedAt    DateTime @updatedAt
 
   memberships       Membership[]
-  createdWorkspaces Workspace[]  @relation("WorkspaceCreator")
+  createdWorkspaces Workspace[]    @relation("WorkspaceCreator")
+  revokedTokens     RevokedToken[]
 }
 
 model Workspace {
@@ -266,4 +267,18 @@ model RepositoryAudit {
   issue FindingIssue? @relation(fields: [issueId], references: [id], onDelete: SetNull)
   @@index([repositoryId, createdAt])
   @@index([issueId, createdAt])
+}
+
+model RevokedToken {
+  id        String   @id @default(cuid())
+  jti       String   @unique
+  userId    String
+  expiresAt DateTime
+  revokedAt DateTime @default(now())
+  reason    String   @default("logout")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
 }

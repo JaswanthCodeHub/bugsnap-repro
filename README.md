@@ -165,6 +165,10 @@ After applying the source changes, generate Prisma and deploy additive migration
 
 Report conversion now requires explicit `reviewed: true`. Classification, suppression and rule changes require reasons. A manual fix is recorded for verification; only comparable rescans can assign FIXED. Previews are clearly illustrative and do not edit repositories.
 
+## Phase 13 release readiness & session hardening
+
+API sessions use `HttpOnly`, `SameSite=Lax` cookies with bounded sliding renewal (`POST /auth/refresh`, `SESSION_TTL_SECONDS=900` default, hard ceiling `SESSION_MAX_LIFETIME_SECONDS=28800`), CSRF token rotation (`bugsnap_csrf` / `x-csrf-token`), and durable PostgreSQL-backed token revocation (`RevokedToken`) with atomic refresh concurrency protection and bounded expired-record cleanup. Global API fallback rate limiting defaults to `API_RATE_LIMIT_MAX=300` requests per minute while preserving strict per-route auth (`5/15m`), refresh (`30/15m`), and scan (`5/1m`) quotas. See [Phase 13 release readiness](docs/phase13-release-readiness.md) for deployment prerequisites, real-browser QA usage, and the development database migration commands.
+
 ## Planned technology
 
 TypeScript, React, Vite, Fastify, PostgreSQL, Prisma, Playwright, Vitest, pnpm workspaces, Turborepo, and Docker Compose.

@@ -7,6 +7,20 @@ export const RULES = [
   {id:"TLS-VERIFY-DISABLED",category:"CONFIGURATION",title:"TLS certificate verification disabled",description:"Explicit disabled certificate verification; deployment context requires review.",severity:"HIGH",enabled:true,configurable:true,documentation:"https://nodejs.org/api/tls.html",fix:"Enable certificate verification and configure an appropriate trusted CA.",before:"const options = { rejectUnauthorized: false };",after:"const options = { rejectUnauthorized: true };"},
   {id:"OSV-DEPENDENCY",category:"DEPENDENCY",title:"Affected dependency version",description:"Exact version appears in OSV advisory metadata. Reachability, exploitability and severity need review.",severity:"MEDIUM",enabled:true,configurable:true,documentation:"https://osv.dev/",fix:"Review the advisory, select a verified unaffected version, upgrade and run compatibility/security tests.",before:"// Affected exact dependency version",after:"// Install a version verified against the advisory; do not invent a fixed version."},
 ] as const;
+export const RULE_SEMANTICS_VERSIONS: Record<string, string> = {
+  "SECRET-CREDENTIAL": "2.0.0",
+  "JS-DYNAMIC-EVAL": "2.0.0",
+  "JS-HTML-SINK": "2.0.0",
+  "JS-SHELL-EXEC": "2.0.0",
+  "PY-SHELL-TRUE": "2.0.0",
+  "TLS-VERIFY-DISABLED": "2.0.0",
+  "OSV-DEPENDENCY": "2.0.0",
+};
+
+export function getRuleSemanticsMap(overrides?: Record<string, string>): Record<string, string> {
+  return { ...RULE_SEMANTICS_VERSIONS, ...(overrides ?? {}) };
+}
+
 export function enabledRuleIds(overrides:unknown):string[] {
   const settings=overrides&&typeof overrides==="object"&&!Array.isArray(overrides)?overrides as Record<string,unknown>:{};
   return RULES.filter(r=>!r.configurable||settings[r.id]!==false).map(r=>r.id);
